@@ -821,6 +821,65 @@ button {
   background: rgba(93, 169, 255, 0.18);
 }
 
+/* Polygon Acceleration Bar (Geometria no Tempo) */
+.poly-accel-wrap {
+  max-width: 760px;
+  margin: 0 auto 14px;
+  padding: 14px 22px 16px;
+  background: rgba(14, 19, 28, 0.88);
+  border: 1px solid #253042;
+  border-radius: 9px;
+}
+
+.poly-accel-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.poly-accel-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font: 700 11px 'DM Mono', monospace;
+  letter-spacing: 1px;
+  color: #f5c469;
+}
+
+.poly-accel-badge {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font: 700 10px 'DM Mono', monospace;
+  background: rgba(245, 196, 105, 0.14);
+  border: 1px solid rgba(245, 196, 105, 0.4);
+  color: #ffe09e;
+}
+
+.poly-accel-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn.accel-btn {
+  background: linear-gradient(135deg, #f5c469, #ff9b55);
+  color: #161006;
+  border-color: #f5c469;
+  font-weight: 800;
+  height: 31px;
+  padding: 0 13px;
+  box-shadow: 0 0 16px rgba(245, 196, 105, 0.28);
+}
+
+.btn.accel-btn.running {
+  background: #ff6b6b;
+  border-color: #ff6b6b;
+  color: #1f0606;
+}
+
 /* Integrated Stage Keyboard */
 .stage-keyboard-section {
   max-width: 780px;

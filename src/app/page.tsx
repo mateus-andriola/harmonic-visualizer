@@ -4,6 +4,7 @@ import {
   BookOpen,
   Check,
   CircleDot,
+  FastForward,
   Hexagon,
   Link2,
   Pause,
@@ -75,10 +76,22 @@ export default function Home() {
   const [customCycleHz, setCustomCycleHz] = useState<number | null>(null);
   const [polygonBeatSound, setPolygonBeatSound] = useState<boolean>(true);
 
+  // Scene 4 (Geometria no Tempo): Acceleration multiplier (× 1.0 up to × targetCycleHz)
+  // At × 1.0, 1 cycle = 1 Hz (slow polyrhythm where pointer rotates and hits polygon vertices).
+  // As it accelerates (like 0:28-0:40 in the video), the pointer spins faster, morphing the
+  // polygons into the continuous harmonic Lissajous curve and turning clicks into a chord!
+  const [polygonAccelMult, setPolygonAccelMult] = useState<number>(1);
+  const [isAutoAccelerating, setIsAutoAccelerating] = useState<boolean>(false);
+
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const animClockRef = useRef<{ lastNow: number | null; elapsed: number }>({
+  const animClockRef = useRef<{
+    lastNow: number | null;
+    elapsed: number;
+    cyclePhase: number;
+  }>({
     lastNow: null,
     elapsed: 0,
+    cyclePhase: 0,
   });
 
   // Web Audio refs
@@ -195,6 +208,11 @@ export default function Home() {
       setCustomCycleHz(cycleHzParam);
     }
 
+    const accelParam = Number(params.get('accel'));
+    if (!Number.isNaN(accelParam) && accelParam >= 0.5 && accelParam <= 500) {
+      setPolygonAccelMult(accelParam);
+    }
+
     const spdParam = Number(params.get('speed'));
     if (!Number.isNaN(spdParam) && spdParam >= 0.2 && spdParam <= 2.5) {
       setSpeed(spdParam);
@@ -220,7 +238,6 @@ export default function Home() {
     matchedChordKey,
   } = useMemo(() => computeHarmonicRatios(activeOffsets), [activeOffsets]);
 
-  // Effective beats per fundamental cycle (uses user-edited customBeats if active, otherwise autoHarmonicRatios)
   const effectiveRatios = useMemo(() => {
     if (customBeats && customBeats.length === activeOffsets.length) {
       return customBeats;
@@ -237,11 +254,67 @@ export default function Home() {
     [firstNoteHz, effectiveRatios, autoFundamentalMultiplier]
   );
 
-  // Effective fundamental cycle frequency (in Hz / cycles per second)
+  // Target fundamental cycle frequency (e.g. 65.4 Hz for C4 Major 4:5:6, or 100 Hz if custom)
   const fundamentalCycleHz = useMemo(
     () => (customCycleHz !== null ? customCycleHz : autoCycleHz),
     [customCycleHz, autoCycleHz]
   );
+
+  // In Scene 4 (Geometria no Tempo), the active cycle multiplier starts at ×1 (slow rhythm)
+  // and can accelerate all the way up to `fundamentalCycleHz` (or 100x).
+  // In Scene 3 (Harmonia 3D), it is always at full `fundamentalCycleHz`.
+  const activeCycleRateHz = useMemo(
+    () => (scene === 'polygons' ? polygonAccelMult : fundamentalCycleHz),
+    [scene, polygonAccelMult, fundamentalCycleHz]
+  );
+
+  // Morph blend factor (0 = pure polygon rhythm, 1 = full harmonic Lissajous curve)
+  // Matches 0:34 -> 0:40 of the reference video: around ×3.5 the Lissajous curve emerges
+  // while polygons fade, completing the transition by ×18+ Hz.
+  const polygonMorphProgress = useMemo(() => {
+    if (scene !== 'polygons' || polygonAccelMult <= 2.2) return 0;
+    const target = Math.max(18, Math.min(45, fundamentalCycleHz * 0.55));
+    const t = Math.min(1, Math.max(0, (polygonAccelMult - 2.2) / (target - 2.2)));
+    return t * t * (3 - 2 * t); // smoothstep
+  }, [scene, polygonAccelMult, fundamentalCycleHz]);
+
+  // Automatic exponential acceleration ramp (× 1 -> × fundamentalCycleHz over ~6.5 seconds)
+  useEffect(() => {
+    if (!isAutoAccelerating) return;
+    let raf = 0;
+    const startNow = performance.now();
+    const startMult = polygonAccelMult >= fundamentalCycleHz * 0.95 ? 1 : polygonAccelMult;
+    const targetMult = Math.max(20, Number(fundamentalCycleHz.toFixed(1)));
+    const durationMs = 6200;
+
+    const step = (now: number) => {
+      const u = Math.min(1, Math.max(0, (now - startNow) / durationMs));
+      // Exponential ramp so slow beats (1x..5x) are clearly counted before zooming to targetMult
+      const current = startMult * (targetMult / startMult) ** u;
+      setPolygonAccelMult(Number(current.toFixed(1)));
+      if (u < 1) {
+        raf = requestAnimationFrame(step);
+      } else {
+        setPolygonAccelMult(targetMult);
+        setIsAutoAccelerating(false);
+      }
+    };
+
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [isAutoAccelerating, fundamentalCycleHz]);
+
+  const handleStartAutoAcceleration = () => {
+    if (isAutoAccelerating) {
+      setIsAutoAccelerating(false);
+      return;
+    }
+    if (polygonAccelMult >= fundamentalCycleHz * 0.9) {
+      setPolygonAccelMult(1);
+    }
+    setPlaying(true);
+    setIsAutoAccelerating(true);
+  };
 
   // Update a single voice's beats-per-cycle
   const handleUpdateVoiceBeat = (voiceIdx: number, newBeatCount: number) => {
@@ -254,6 +327,8 @@ export default function Home() {
   const handleResetCustomBeats = () => {
     setCustomBeats(null);
     setCustomCycleHz(null);
+    setPolygonAccelMult(1);
+    setIsAutoAccelerating(false);
   };
 
   // Select a chord preset and sync active keyboard intervals
@@ -289,7 +364,8 @@ export default function Home() {
       const pc = (((root + offset) % 12) + 12) % 12;
       const relSemitone = offset - firstOffset;
       const ratioVal = effectiveRatios[idx] || 1;
-      const exactRatioHz = fundamentalCycleHz * ratioVal;
+      const targetRatioHz = fundamentalCycleHz * ratioVal;
+      const currentInstantHz = activeCycleRateHz * ratioVal;
 
       return {
         offset,
@@ -298,14 +374,23 @@ export default function Home() {
         label: midiLabel(midi),
         namePt: NOTE_NAMES_PT[pc],
         intervalLabel: INTERVAL_LABELS_PT[relSemitone] || `+${relSemitone} ST`,
-        hz: exactRatioHz,
+        hz: targetRatioHz,
+        instantHz: currentInstantHz,
         equalHz: midiToHz(midi),
         ratio: ratioVal,
         color: VOICE_PALETTE[idx % VOICE_PALETTE.length],
         axis: idx === 0 ? 'X' : idx === 1 ? 'Y' : idx === 2 ? 'Z' : `W${idx + 1}`,
       };
     });
-  }, [activeOffsets, baseMidi, root, firstOffset, effectiveRatios, fundamentalCycleHz]);
+  }, [
+    activeOffsets,
+    baseMidi,
+    root,
+    firstOffset,
+    effectiveRatios,
+    fundamentalCycleHz,
+    activeCycleRateHz,
+  ]);
 
   const activeChordTitlePt = useMemo(() => {
     if (customBeats) {
@@ -396,6 +481,9 @@ export default function Home() {
     if (customCycleHz !== null) {
       params.set('cycleHz', String(customCycleHz));
     }
+    if (polygonAccelMult !== 1) {
+      params.set('accel', String(polygonAccelMult));
+    }
     params.set('speed', String(speed));
     params.set('clicks', polygonBeatSound ? '1' : '0');
     if (showExplanation) {
@@ -420,6 +508,7 @@ export default function Home() {
     activeOffsets,
     customBeats,
     customCycleHz,
+    polygonAccelMult,
     speed,
     polygonBeatSound,
     showExplanation,
@@ -445,6 +534,18 @@ export default function Home() {
     return raw < 20 ? Number(raw.toFixed(1)) : Math.round(raw);
   };
 
+  // Logarithmic slider helpers for Scene 4 Acceleration (×1 .. ×targetMax)
+  const maxAccelTarget = Math.max(100, Math.ceil(fundamentalCycleHz));
+  const accelToSlider = (mult: number) => {
+    const clamped = Math.max(1, Math.min(maxAccelTarget, mult));
+    return Math.round((Math.log(clamped) / Math.log(maxAccelTarget)) * 1000);
+  };
+  const sliderToAccel = (val: number) => {
+    const norm = Math.max(0, Math.min(1, val / 1000));
+    const raw = maxAccelTarget ** norm;
+    return raw < 10 ? Number(raw.toFixed(1)) : Math.round(raw * 10) / 10;
+  };
+
   // Trigger a short percussive click/pluck in Web Audio
   const triggerClick = useCallback(
     (freq = 800, gainLevel = 0.25) => {
@@ -454,14 +555,14 @@ export default function Home() {
       const osc = ctx.createOscillator();
       const g = ctx.createGain();
       osc.type = 'triangle';
-      osc.frequency.setValueAtTime(freq, now);
-      osc.frequency.exponentialRampToValueAtTime(Math.max(40, freq * 0.35), now + 0.045);
+      osc.frequency.setValueAtTime(Math.max(60, freq), now);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(40, freq * 0.35), now + 0.04);
       g.gain.setValueAtTime(gainLevel * volume, now);
-      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.05);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.045);
       osc.connect(g);
       g.connect(ctx.destination);
       osc.start(now);
-      osc.stop(now + 0.055);
+      osc.stop(now + 0.05);
     },
     [volume]
   );
@@ -551,13 +652,28 @@ export default function Home() {
         osc.start();
         return osc;
       });
-    } else {
+    } else if (scene === 'keyboard') {
       const count = Math.max(1, activeNotes.length);
       master.gain.setTargetAtTime(volume / Math.sqrt(count), now, 0.02);
       oscNodesRef.current = activeNotes.map((n) => {
         const osc = ctx.createOscillator();
         osc.type = 'sine';
         osc.frequency.setValueAtTime(n.hz, now);
+        osc.connect(master);
+        osc.start();
+        return osc;
+      });
+    } else if (scene === 'polygons') {
+      // In Scene 4, as polygonAccelMult accelerates past ~5x, continuous harmonic oscillators fade in
+      // and rise in pitch with `n.instantHz = polygonAccelMult * n.ratio`, just like 0:28-0:40 in the video!
+      const count = Math.max(1, activeNotes.length);
+      const toneBlend =
+        polygonAccelMult < 4 ? 0 : Math.min(1, (polygonAccelMult - 4) / 10);
+      master.gain.setTargetAtTime((volume * toneBlend) / Math.sqrt(count), now, 0.03);
+      oscNodesRef.current = activeNotes.map((n) => {
+        const osc = ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(Math.max(20, n.instantHz), now);
         osc.connect(master);
         osc.start();
         return osc;
@@ -569,10 +685,47 @@ export default function Home() {
     pulseHz < 20,
     polyAnalysis.freqA,
     polyAnalysis.freqB,
-    activeNotes,
+    activeNotes.length,
     triggerClick,
     volume,
   ]);
+
+  // Smoothly update Scene 4 oscillator frequencies & gain when accelerating the pointer
+  useEffect(() => {
+    if (!audioOn || scene !== 'polygons') return;
+    const ctx = audioCtxRef.current;
+    const master = masterGainRef.current;
+    if (!ctx || !master) return;
+
+    const count = Math.max(1, activeNotes.length);
+    const toneBlend =
+      polygonAccelMult < 4 ? 0 : Math.min(1, (polygonAccelMult - 4) / 10);
+    master.gain.setTargetAtTime(
+      (volume * toneBlend) / Math.sqrt(count),
+      ctx.currentTime,
+      0.025
+    );
+
+    activeNotes.forEach((n, idx) => {
+      const osc = oscNodesRef.current[idx];
+      if (osc) {
+        osc.frequency.setTargetAtTime(Math.max(20, n.instantHz), ctx.currentTime, 0.02);
+      }
+    });
+  }, [polygonAccelMult, activeNotes, audioOn, scene, volume]);
+
+  // Smoothly update Scene 3 oscillator frequencies when changing chord/notes
+  useEffect(() => {
+    if (!audioOn || scene !== 'keyboard') return;
+    const ctx = audioCtxRef.current;
+    if (!ctx) return;
+    activeNotes.forEach((n, idx) => {
+      const osc = oscNodesRef.current[idx];
+      if (osc) {
+        osc.frequency.setTargetAtTime(n.hz, ctx.currentTime, 0.02);
+      }
+    });
+  }, [activeNotes, audioOn, scene]);
 
   // Smoothly update oscillator frequency in real-time when dragging the Scene 1 slider (>= 20 Hz)
   useEffect(() => {
@@ -594,19 +747,22 @@ export default function Home() {
   // Smoothly update volume
   useEffect(() => {
     if (masterGainRef.current && audioCtxRef.current) {
+      const count = Math.max(1, activeNotes.length);
       const divisor =
-        scene === 'pulse'
-          ? 1
-          : scene === 'polyrhythm'
-          ? Math.sqrt(2)
-          : Math.sqrt(Math.max(1, activeNotes.length));
+        scene === 'pulse' ? 1 : scene === 'polyrhythm' ? Math.sqrt(2) : Math.sqrt(count);
+      const toneBlend =
+        scene === 'polygons'
+          ? polygonAccelMult < 4
+            ? 0
+            : Math.min(1, (polygonAccelMult - 4) / 10)
+          : 1;
       masterGainRef.current.gain.setTargetAtTime(
-        volume / divisor,
+        (volume * toneBlend) / divisor,
         audioCtxRef.current.currentTime,
         0.02
       );
     }
-  }, [volume, scene, activeNotes.length]);
+  }, [volume, scene, activeNotes.length, polygonAccelMult]);
 
   useEffect(() => () => stopAllAudio(), [stopAllAudio]);
 
@@ -653,6 +809,12 @@ export default function Home() {
         if (animClockRef.current.lastNow !== null) {
           const dt = Math.max(0, Math.min(0.1, (now - animClockRef.current.lastNow) / 1000));
           animClockRef.current.elapsed += dt * speed;
+          // In Scene 4, the pointer angular velocity is proportional to polygonAccelMult!
+          // At ×1.0, 1 full rotation takes 2.4s (easy to follow). As polygonAccelMult increases,
+          // the pointer accelerates smoothly!
+          const visualRotationsPerSec = (0.42 * polygonAccelMult ** 0.72) * speed;
+          animClockRef.current.cyclePhase =
+            (animClockRef.current.cyclePhase + dt * visualRotationsPerSec) % 1;
         }
         animClockRef.current.lastNow = now;
       } else {
@@ -928,7 +1090,13 @@ export default function Home() {
       }
 
       // =========================================================================
-      // SCENE 4: CICLO POLIGONAL (Nested Polygons & Fundamental Cycle Clock)
+      // SCENE 4: GEOMETRIA NO TEMPO (Polygons + Pointer Acceleration -> Lissajous)
+      // Matches 0:28-0:40 and 0:54-1:04 of the video:
+      // 1) At low multiplier (× 1), the white clock hand rotates around the center,
+      //    hitting the polygon vertices (e.g. 2:3 or 4:5:6) and triggering clicks.
+      // 2) As the user accelerates the pointer (× 1 -> × 100 / × 65.4), the clock hand
+      //    spins faster and faster, the polygons fade, and the continuous harmonic
+      //    Lissajous curve materializes out of the fast oscillation!
       // =========================================================================
       else if (scene === 'polygons') {
         const cx = w / 2;
@@ -936,10 +1104,7 @@ export default function Home() {
         const maxR = Math.min(w, h) * 0.41;
         const minR = maxR * 0.46;
 
-        // 1 fundamental cycle period (3.2 seconds at 1x speed)
-        const cycleDurationSec = 3.2;
-        const rawProgress = (elapsedSec / cycleDurationSec) % 1;
-        const cycleProgress = ((rawProgress % 1) + 1) % 1; // strictly in [0, 1)
+        const cycleProgress = ((animClockRef.current.cyclePhase % 1) + 1) % 1;
         const clockAngle = -Math.PI / 2 + cycleProgress * Math.PI * 2;
 
         const notesToRender = activeNotes.slice(0, 5);
@@ -949,6 +1114,10 @@ export default function Home() {
           lastPolygonBeatsRef.current = new Array(count).fill(-1);
         }
 
+        // Polygon opacity fades smoothly as morphProgress approaches 1, but stays partially
+        // visible so the user sees the geometric skeleton behind the curve
+        const polyAlpha = Math.max(0.14, 1 - polygonMorphProgress * 0.82);
+
         notesToRender.forEach((note, idx) => {
           const sides = Math.max(1, Math.min(24, Math.round(note.ratio) || 1));
           const r =
@@ -957,7 +1126,7 @@ export default function Home() {
           // Faint inscribed circle
           ctx.beginPath();
           ctx.arc(cx, cy, r, 0, Math.PI * 2);
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.045)';
+          ctx.strokeStyle = `rgba(255, 255, 255, ${0.05 * polyAlpha})`;
           ctx.lineWidth = 1;
           ctx.stroke();
 
@@ -972,7 +1141,7 @@ export default function Home() {
             });
           }
 
-          // Draw polygon edges (if sides >= 2) or full circular path if sides === 1
+          // Draw polygon edges
           ctx.save();
           ctx.beginPath();
           if (sides === 1) {
@@ -984,9 +1153,17 @@ export default function Home() {
             ctx.closePath();
           }
           ctx.strokeStyle = note.color;
-          ctx.globalAlpha = 0.85;
+          ctx.globalAlpha = 0.85 * polyAlpha;
           ctx.lineWidth = 2.2;
           ctx.stroke();
+          ctx.restore();
+
+          // Small side-count label next to each polygon ring (like '2' and '3' in frame_03.jpg)
+          ctx.save();
+          ctx.font = '800 13px Manrope, sans-serif';
+          ctx.fillStyle = note.color;
+          ctx.globalAlpha = polyAlpha;
+          ctx.fillText(String(sides), cx + r * 0.78 + 14, cy - r * 0.62);
           ctx.restore();
 
           // Determine current beat index strictly in 0 .. sides-1
@@ -994,89 +1171,101 @@ export default function Home() {
           const currentVertexIdx = ((Math.floor(exactBeat) % sides) + sides) % sides;
           const beatFrac = Math.max(0, Math.min(1, exactBeat - Math.floor(exactBeat)));
 
+          // Trigger discrete rhythmic clicks when below ~12x acceleration; above that,
+          // the continuous oscillators take over smoothly (just like the ear stops counting at 20 Hz!)
           if (
             playing &&
             audioOn &&
             polygonBeatSound &&
+            polygonAccelMult < 14 &&
             lastPolygonBeatsRef.current[idx] !== currentVertexIdx
           ) {
             lastPolygonBeatsRef.current[idx] = currentVertexIdx;
-            triggerClick(note.hz, 0.14);
+            const clickGain = Math.max(0.03, 0.16 * (1 - polygonAccelMult / 15));
+            triggerClick(note.hz, clickGain);
           }
 
-          // Draw vertices (glow bright white when hit!)
+          // Draw vertices (glow bright white when hit by the rotating clock hand!)
           vertices.forEach((v, k) => {
-            const isJustHit = k === currentVertexIdx && beatFrac < 0.25;
+            const isJustHit = k === currentVertexIdx && beatFrac < 0.28;
             ctx.save();
+            ctx.globalAlpha = polyAlpha;
             if (isJustHit) {
-              const pulseRadius = 10 + (1 - beatFrac / 0.25) * 9;
+              const pulseRadius = 10 + (1 - beatFrac / 0.28) * 11;
               ctx.beginPath();
               ctx.arc(v.x, v.y, pulseRadius, 0, Math.PI * 2);
-              ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
-              ctx.lineWidth = 1.5;
+              ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+              ctx.lineWidth = 1.6;
               ctx.stroke();
             }
 
             ctx.beginPath();
-            ctx.arc(v.x, v.y, k === 0 ? 6 : 5.2, 0, Math.PI * 2);
+            ctx.arc(v.x, v.y, isJustHit ? 7.5 : 5.2, 0, Math.PI * 2);
             ctx.fillStyle = isJustHit ? '#ffffff' : note.color;
             ctx.shadowColor = isJustHit ? '#ffffff' : note.color;
-            ctx.shadowBlur = isJustHit ? 16 : 8;
+            ctx.shadowBlur = isJustHit ? 18 : 8;
             ctx.fill();
             ctx.restore();
           });
 
           // Draw white traveller dot moving along the polygon perimeter
-          let tx = cx;
-          let ty = cy - r;
-          if (sides === 1 || vertices.length < 2) {
-            tx = cx + Math.cos(clockAngle) * r;
-            ty = cy + Math.sin(clockAngle) * r;
-          } else {
-            const segIdx = currentVertexIdx;
-            const nextIdx = (segIdx + 1) % vertices.length;
-            const vA = vertices[segIdx] || vertices[0];
-            const vB = vertices[nextIdx] || vertices[0];
-            tx = vA.x + (vB.x - vA.x) * beatFrac;
-            ty = vA.y + (vB.y - vA.y) * beatFrac;
+          if (polyAlpha > 0.22) {
+            let tx = cx;
+            let ty = cy - r;
+            if (sides === 1 || vertices.length < 2) {
+              tx = cx + Math.cos(clockAngle) * r;
+              ty = cy + Math.sin(clockAngle) * r;
+            } else {
+              const segIdx = currentVertexIdx;
+              const nextIdx = (segIdx + 1) % vertices.length;
+              const vA = vertices[segIdx] || vertices[0];
+              const vB = vertices[nextIdx] || vertices[0];
+              tx = vA.x + (vB.x - vA.x) * beatFrac;
+              ty = vA.y + (vB.y - vA.y) * beatFrac;
+            }
+
+            ctx.save();
+            ctx.globalAlpha = polyAlpha;
+            ctx.beginPath();
+            ctx.arc(tx, ty, 13, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.arc(tx, ty, 7.2, 0, Math.PI * 2);
+            ctx.fillStyle = '#ffffff';
+            ctx.shadowColor = '#ffffff';
+            ctx.shadowBlur = 16;
+            ctx.fill();
+            ctx.restore();
           }
-
-          ctx.save();
-          ctx.beginPath();
-          ctx.arc(tx, ty, 13, 0, Math.PI * 2);
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
-          ctx.lineWidth = 1.2;
-          ctx.stroke();
-
-          ctx.beginPath();
-          ctx.arc(tx, ty, 7.5, 0, Math.PI * 2);
-          ctx.fillStyle = '#ffffff';
-          ctx.shadowColor = '#ffffff';
-          ctx.shadowBlur = 16;
-          ctx.fill();
-          ctx.restore();
         });
 
-        // Vertical 12-o'clock reference sync line
+        // Rotating white clock pointer hand (the core element from 0:28-0:36!)
         ctx.save();
+        ctx.globalAlpha = Math.max(0.2, 1 - polygonMorphProgress * 0.75);
+        // Subtle 12-o'clock reference tick
         ctx.beginPath();
-        ctx.moveTo(cx, cy);
-        ctx.lineTo(cx, cy - maxR - 12);
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
-        ctx.lineWidth = 2.6;
-        ctx.shadowColor = '#ffffff';
-        ctx.shadowBlur = 12;
+        ctx.moveTo(cx, cy - maxR - 16);
+        ctx.lineTo(cx, cy - maxR + 4);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+        ctx.lineWidth = 2;
         ctx.stroke();
 
-        // Sweeping angular radar line
+        // Main rotating white clock pointer from center out to the outer polygon
+        const pointerLen = maxR * 0.92;
         ctx.beginPath();
         ctx.moveTo(cx, cy);
         ctx.lineTo(
-          cx + Math.cos(clockAngle) * (maxR + 6),
-          cy + Math.sin(clockAngle) * (maxR + 6)
+          cx + Math.cos(clockAngle) * pointerLen,
+          cy + Math.sin(clockAngle) * pointerLen
         );
-        ctx.strokeStyle = 'rgba(245, 196, 105, 0.45)';
-        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 3.2;
+        ctx.lineCap = 'round';
+        ctx.shadowColor = '#ffffff';
+        ctx.shadowBlur = 14;
         ctx.stroke();
 
         // Center golden pivot dot
@@ -1087,6 +1276,109 @@ export default function Home() {
         ctx.shadowBlur = 14;
         ctx.fill();
         ctx.restore();
+
+        // EMERGING HARMONIC LISSAJOUS CURVE (like frame_11.jpg / chord_08.jpg when accelerating!)
+        // As polygonMorphProgress increases from 0 -> 1, the fast-spinning polygon oscillations
+        // draw the glowing harmonic figure directly over the polygons!
+        if (polygonMorphProgress > 0.01) {
+          const r0 = activeNotes[0]?.ratio || 2;
+          const r1 = activeNotes[1]?.ratio || 3;
+          const r2 = activeNotes[2]?.ratio || r1;
+          const lissRadius = maxR * 0.88;
+
+          const grad = ctx.createLinearGradient(
+            cx - lissRadius,
+            cy - lissRadius,
+            cx + lissRadius,
+            cy + lissRadius
+          );
+          activeNotes.forEach((n, idx) => {
+            const stop = activeNotes.length === 1 ? 0.5 : idx / (activeNotes.length - 1);
+            grad.addColorStop(stop, n.color);
+          });
+
+          const totalSteps = 1600;
+          // Progressive draw-in during early acceleration (0 < morph < 0.7), full closed curve after
+          const visibleSteps = Math.floor(
+            totalSteps * Math.min(1, 0.25 + polygonMorphProgress * 0.95)
+          );
+          const rotY = elapsedSec * 0.55;
+          const rotX = 0.38 + Math.sin(elapsedSec * 0.3) * 0.14;
+
+          ctx.save();
+          ctx.globalAlpha = Math.min(1, polygonMorphProgress * 1.15);
+          ctx.beginPath();
+
+          for (let i = 0; i <= visibleSteps; i++) {
+            const t = (i / totalSteps) * Math.PI * 2;
+            let sx: number;
+            let sy: number;
+
+            if (activeNotes.length <= 2) {
+              // 2D Lissajous (e.g. 2:3 Fifth as shown at 0:34-0:40 in the video)
+              sx = cx + Math.sin(r1 * t + elapsedSec * 0.9) * lissRadius;
+              sy = cy + Math.sin(r0 * t) * lissRadius;
+            } else {
+              // 3D Harmonic Knot (e.g. 4:5:6 Major Triad as shown at 0:58-1:04 in the video)
+              const x3 = Math.sin(r0 * t);
+              const y3 = Math.sin(r1 * t + Math.PI / 4);
+              const z3 = Math.sin(r2 * t + Math.PI / 2);
+
+              const cosY = Math.cos(rotY);
+              const sinY = Math.sin(rotY);
+              const xRot = x3 * cosY - z3 * sinY;
+              const zRot = x3 * sinY + z3 * cosY;
+
+              const cosX = Math.cos(rotX);
+              const sinX = Math.sin(rotX);
+              const yRot = y3 * cosX - zRot * sinX;
+
+              sx = cx + xRot * lissRadius;
+              sy = cy + yRot * lissRadius * 0.92;
+            }
+
+            i === 0 ? ctx.moveTo(sx, sy) : ctx.lineTo(sx, sy);
+          }
+
+          ctx.strokeStyle = grad;
+          ctx.lineWidth = 3.2;
+          ctx.shadowColor = activeNotes[0]?.color || '#5da9ff';
+          ctx.shadowBlur = 18;
+          ctx.stroke();
+
+          // Glowing white travelling nodes on the emerging Lissajous curve
+          for (let k = 0; k < Math.min(3, activeNotes.length); k++) {
+            const tk = elapsedSec * 0.8 + (k * Math.PI * 2) / 3;
+            let px: number;
+            let py: number;
+            if (activeNotes.length <= 2) {
+              px = cx + Math.sin(r1 * tk + elapsedSec * 0.9) * lissRadius;
+              py = cy + Math.sin(r0 * tk) * lissRadius;
+            } else {
+              const x3 = Math.sin(r0 * tk);
+              const y3 = Math.sin(r1 * tk + Math.PI / 4);
+              const z3 = Math.sin(r2 * tk + Math.PI / 2);
+              const cosY = Math.cos(rotY);
+              const sinY = Math.sin(rotY);
+              const xRot = x3 * cosY - z3 * sinY;
+              const zRot = x3 * sinY + z3 * cosY;
+              const cosX = Math.cos(rotX);
+              const sinX = Math.sin(rotX);
+              const yRot = y3 * cosX - zRot * sinX;
+              px = cx + xRot * lissRadius;
+              py = cy + yRot * lissRadius * 0.92;
+            }
+
+            ctx.fillStyle = '#ffffff';
+            ctx.shadowColor = '#ffffff';
+            ctx.shadowBlur = 14;
+            ctx.beginPath();
+            ctx.arc(px, py, 5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          ctx.restore();
+        }
       }
 
       if (playing) {
@@ -1105,6 +1397,8 @@ export default function Home() {
     activeNotes,
     audioOn,
     polygonBeatSound,
+    polygonAccelMult,
+    polygonMorphProgress,
     triggerClick,
   ]);
 
@@ -1144,7 +1438,7 @@ export default function Home() {
       title: 'Polirritmia & Consonância',
       desc: 'Combine duas frequências ortogonais (↕ e ↔) para visualizar a curva paramétrica da razão harmônica.',
       Icon: CircleDot,
-      explanationTitle: 'Como funciona a Figura de Lissajous Bimensional',
+      explanationTitle: 'Como funciona a Figura de Lissajous Bidimensional',
       explanationParagraphs: [
         'Uma curva de Lissajous mapeia duas oscilações senoidais perpendiculares: uma controla o deslocamento vertical y(t) = sen(A·t) e a outra o deslocamento horizontal x(t) = sen(B·t + φ).',
         'Quando a razão A : B entre as duas frequências é formada por números inteiros pequenos (como 2:3 na Quinta Justa ou 3:4 na Quarta Justa), a trajetória se fecha perfeitamente em um desenho estacionário e o ouvido percebe consonância harmônica.',
@@ -1191,22 +1485,22 @@ export default function Home() {
       id: 'polygons',
       step: '04 · CICLO POLIGONAL',
       title: 'Geometria no Tempo',
-      desc: 'Polígonos inscritos mostram quantas batidas cada nota executa dentro de um único ciclo fundamental.',
+      desc: 'Acelere o ponteiro da polirritmia (× 1 até a frequência real) e veja os polígonos virarem um acorde!',
       Icon: Hexagon,
-      explanationTitle: 'Como funciona a Geometria Poligonal do Ciclo Fundamental',
+      explanationTitle: 'Da Polirritmia Poligonal ao Acorde: Acelerando o Ponteiro',
       explanationParagraphs: [
-        'Em vez de observar 1 segundo inteiro (onde centenas de oscilações ocorrem), esta representação normaliza o tempo para a duração de 1 único Ciclo Fundamental comum às notas selecionadas.',
-        'O número de batidas que cada nota executa dentro desse ciclo determina o número de vértices do seu polígono inscrito (4 batidas = quadrado, 5 = pentágono, 6 = hexágono). Todos os cursores partem juntos do topo (12h) e voltam a se alinhar exatamente ao final de cada ciclo.',
+        'Em velocidade baixa (× 1,0), o ponteiro gira lentamente pelo círculo e toca os vértices de cada polígono inscrito (por exemplo, 2 contra 3, ou 4 contra 5 contra 6), produzindo uma polirritmia onde você consegue contar cada batida.',
+        'Ao acelerar o ponteiro (multiplicando o ciclo fundamental por × 10, × 65,4 ou × 100), as batidas cruzam o limiar de 20 Hz: o ouvido deixa de ouvir cliques separados e passa a ouvir o intervalo ou acorde musical contínuo, enquanto a trajetória visual se funde na curva harmônica de Lissajous!',
       ],
       explanationFormulas: [
         { label: 'Polígonos Inscritos (Vértices)', value: effectiveRatios.join(' : ') },
         {
-          label: 'Taxa de Repetição Real',
-          value: `${fundamentalCycleHz.toFixed(2)} ciclos fundamentais / s`,
+          label: 'Multiplicador Atual do Ponteiro',
+          value: `× ${polygonAccelMult.toFixed(1)} Hz`,
         },
         {
-          label: 'Duração Real de 1 Ciclo',
-          value: `${(1000 / Math.max(0.1, fundamentalCycleHz)).toFixed(2)} ms`,
+          label: 'Frequências Instantâneas',
+          value: activeNotes.map((n) => `${n.instantHz.toFixed(1)} Hz`).join(' · '),
         },
       ],
     },
@@ -1327,7 +1621,9 @@ export default function Home() {
               <button
                 className="btn"
                 onClick={() => {
-                  animClockRef.current = { lastNow: null, elapsed: 0 };
+                  animClockRef.current = { lastNow: null, elapsed: 0, cyclePhase: 0 };
+                  setIsAutoAccelerating(false);
+                  setPolygonAccelMult(1);
                   setPlaying(false);
                   setTimeout(() => setPlaying(true), 25);
                 }}
@@ -1385,7 +1681,10 @@ export default function Home() {
                 </div>
                 <div className="explanation-formula-box">
                   {currentSceneMeta.explanationFormulas.map((item) => (
-                    <div key={item.label} style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>
+                    <div
+                      key={item.label}
+                      style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}
+                    >
                       <span>{item.label}:</span>
                       <b className="gold">{item.value}</b>
                     </div>
@@ -1594,7 +1893,7 @@ export default function Home() {
                   </select>
                 </div>
                 <div className="control-block">
-                  <label>CICLO FUNDAMENTAL (HZ)</label>
+                  <label>CICLO ALVO (HZ)</label>
                   <input
                     type="number"
                     min={1}
@@ -1607,7 +1906,7 @@ export default function Home() {
                         setCustomCycleHz(val);
                       }
                     }}
-                    title="Alterar a frequência base (ciclos por segundo) que multiplica as batidas por ciclo"
+                    title="Alterar a frequência alvo do ciclo fundamental (Hz)"
                   />
                 </div>
                 {scene === 'polygons' && (
@@ -1714,29 +2013,36 @@ export default function Home() {
               {scene === 'polygons' && (
                 <>
                   <div className="stage-kicker">
-                    GEOMETRIA DO CICLO · <strong>{activeChordTitlePt.toUpperCase()}</strong>
+                    POLIRRITMIA → HARMONIA · <strong>{activeChordTitlePt.toUpperCase()}</strong>
                   </div>
-                  <div className="ratio-hero">
-                    {activeNotes.map((n, idx) => (
-                      <span
-                        key={n.midi}
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}
-                      >
+                  {polygonAccelMult <= 1.2 ? (
+                    <div className="ratio-hero">
+                      {activeNotes.map((n, idx) => (
                         <span
-                          style={{
-                            color: n.color,
-                            textShadow: `0 0 22px ${n.color}`,
-                          }}
+                          key={n.midi}
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}
                         >
-                          {n.ratio}
+                          <span
+                            style={{
+                              color: n.color,
+                              textShadow: `0 0 22px ${n.color}`,
+                            }}
+                          >
+                            {n.ratio}
+                          </span>
+                          {idx < activeNotes.length - 1 && <span className="colon">:</span>}
                         </span>
-                        {idx < activeNotes.length - 1 && <span className="colon">:</span>}
-                      </span>
-                    ))}
-                  </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="stage-hero-number gold-glow">
+                      × {polygonAccelMult.toFixed(1).replace('.', ',')}
+                    </div>
+                  )}
                   <div className="stage-sub">
-                    BATIDAS POR CICLO FUNDAMENTAL (1 CICLO ={' '}
-                    {fundamentalCycleHz.toFixed(1).replace('.', ',')} Hz)
+                    PROPORÇÃO {effectiveRatios.join(' : ')} · MULTIPLICADOR DO PONTEIRO = ×{' '}
+                    {polygonAccelMult.toFixed(1).replace('.', ',')} Hz (
+                    {activeNotes.map((n) => `${n.instantHz.toFixed(0)} Hz`).join(' · ')})
                   </div>
                 </>
               )}
@@ -1783,14 +2089,14 @@ export default function Home() {
                       </button>
                     </div>
                   ))}
-                  {(customBeats !== null || customCycleHz !== null) && (
+                  {(customBeats !== null || customCycleHz !== null || polygonAccelMult !== 1) && (
                     <button
                       type="button"
                       className="chip-btn"
                       onClick={handleResetCustomBeats}
-                      title="Restaurar proporção natural do acorde selecionado"
+                      title="Restaurar proporção natural e ponteiro em × 1"
                     >
-                      Restaurar Proporção do Acorde
+                      Restaurar Padrão
                     </button>
                   )}
                 </div>
@@ -1799,6 +2105,89 @@ export default function Home() {
 
             {/* Interactive Canvas */}
             <canvas ref={canvasRef} className="visual-canvas" />
+
+            {/* SCENE 4 ACCELERATION BAR (0:28 -> 0:40 Video Feature: Accelerate the Pointer!) */}
+            {scene === 'polygons' && (
+              <div className="poly-accel-wrap">
+                <div className="poly-accel-top">
+                  <div className="poly-accel-title">
+                    <FastForward size={15} />
+                    <span>ACELERAÇÃO DO PONTEIRO (POLIRRITMIA → ACORDE)</span>
+                    <span className="poly-accel-badge">
+                      × {polygonAccelMult.toFixed(1).replace('.', ',')} Hz ·{' '}
+                      {polygonAccelMult < 4
+                        ? 'RITMO POLIGONAL'
+                        : polygonAccelMult < 18
+                        ? 'TRANSIÇÃO (EMERGINDO CURVA)'
+                        : 'HARMONIA / ACORDE CONTÍNUO'}
+                    </span>
+                  </div>
+
+                  <div className="poly-accel-actions">
+                    <button
+                      type="button"
+                      className={`btn accel-btn ${isAutoAccelerating ? 'running' : ''}`}
+                      onClick={handleStartAutoAcceleration}
+                    >
+                      <FastForward size={14} />
+                      {isAutoAccelerating
+                        ? 'Parar Aceleração'
+                        : `Acelerar Ponteiro (×1 → ×${fundamentalCycleHz.toFixed(1).replace('.', ',')})`}
+                    </button>
+                    <button
+                      type="button"
+                      className="chip-btn"
+                      onClick={() => {
+                        setIsAutoAccelerating(false);
+                        setPolygonAccelMult(1);
+                      }}
+                    >
+                      × 1 (Ritmo)
+                    </button>
+                    <button
+                      type="button"
+                      className="chip-btn"
+                      onClick={() => {
+                        setIsAutoAccelerating(false);
+                        setPolygonAccelMult(Number(fundamentalCycleHz.toFixed(1)));
+                      }}
+                    >
+                      × {fundamentalCycleHz.toFixed(1).replace('.', ',')} (Acorde Real)
+                    </button>
+                    <button
+                      type="button"
+                      className="chip-btn"
+                      onClick={() => {
+                        setIsAutoAccelerating(false);
+                        setPolygonAccelMult(100);
+                      }}
+                    >
+                      × 100
+                    </button>
+                  </div>
+                </div>
+
+                <input
+                  type="range"
+                  min={0}
+                  max={1000}
+                  step={1}
+                  value={accelToSlider(polygonAccelMult)}
+                  onChange={(e) => {
+                    setIsAutoAccelerating(false);
+                    setPolygonAccelMult(sliderToAccel(Number(e.target.value)));
+                  }}
+                  style={{ width: '100%', accentColor: '#f5c469', cursor: 'pointer' }}
+                />
+
+                <div className="pulse-ticks">
+                  <span>× 1 (Polirritmia Lenta)</span>
+                  <span>× 3.5 (Fusão Visual)</span>
+                  <span>× 20 (Limiar Tonal)</span>
+                  <span>× {maxAccelTarget} Hz (Harmonia)</span>
+                </div>
+              </div>
+            )}
 
             {/* SCENE 1 FOOTER */}
             {scene === 'pulse' && (
@@ -2037,24 +2426,29 @@ export default function Home() {
               <div className="stage-keyboard-section">
                 {/* X · 261,6 Hz   Y · 327,0 Hz   Z · 392,4 Hz */}
                 <div className="axis-frequency-strip">
-                  {activeNotes.map((n) => (
-                    <div
-                      key={n.midi}
-                      className="axis-pill"
-                      style={{
-                        color: n.color,
-                        borderColor: `${n.color}44`,
-                        boxShadow: `0 0 14px ${n.color}22`,
-                      }}
-                    >
-                      <span>{n.axis}</span>
-                      <span>·</span>
-                      <span>{n.hz.toFixed(1).replace('.', ',')} Hz</span>
-                      <span style={{ opacity: 0.8, fontSize: 11 }}>
-                        ({n.ratio} batidas × {fundamentalCycleHz.toFixed(1).replace('.', ',')} Hz)
-                      </span>
-                    </div>
-                  ))}
+                  {activeNotes.map((n) => {
+                    const shownHz = scene === 'polygons' ? n.instantHz : n.hz;
+                    const shownMult =
+                      scene === 'polygons' ? polygonAccelMult : fundamentalCycleHz;
+                    return (
+                      <div
+                        key={n.midi}
+                        className="axis-pill"
+                        style={{
+                          color: n.color,
+                          borderColor: `${n.color}44`,
+                          boxShadow: `0 0 14px ${n.color}22`,
+                        }}
+                      >
+                        <span>{n.axis}</span>
+                        <span>·</span>
+                        <span>{shownHz.toFixed(1).replace('.', ',')} Hz</span>
+                        <span style={{ opacity: 0.8, fontSize: 11 }}>
+                          ({n.ratio} × {shownMult.toFixed(1).replace('.', ',')} Hz)
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
 
                 {/* Quick Chord Ratio Preset Chips */}
@@ -2148,6 +2542,8 @@ export default function Home() {
                   ? 'ESCALA LOGARÍTMICA · 1 Hz ATÉ 1000 Hz (FRONTEIRA RITMO/NOTA EM 20 Hz)'
                   : scene === 'polyrhythm'
                   ? `PROPORÇÃO ${polyAnalysis.ratioA}:${polyAnalysis.ratioB} · CICLO BASE = ${polyAnalysis.multiplierHz} Hz`
+                  : scene === 'polygons'
+                  ? `PROPORÇÃO ${effectiveRatios.join(':')} · PONTEIRO × ${polygonAccelMult.toFixed(1)} Hz`
                   : `BATIDAS POR CICLO ${effectiveRatios.join(':')} · CICLO FUNDAMENTAL = ${fundamentalCycleHz.toFixed(2)} Hz`}
               </span>
             </div>
@@ -2184,9 +2580,10 @@ export default function Home() {
                   </span>
                 </div>
                 <div className="tone-hz">
-                  {n.hz.toFixed(1)}{' '}
+                  {(scene === 'polygons' ? n.instantHz : n.hz).toFixed(1)}{' '}
                   <span>
-                    Hz ({n.ratio} × {fundamentalCycleHz.toFixed(1)} Hz)
+                    Hz ({n.ratio} ×{' '}
+                    {(scene === 'polygons' ? polygonAccelMult : fundamentalCycleHz).toFixed(1)} Hz)
                   </span>
                 </div>
                 <div className="tone-foot">
